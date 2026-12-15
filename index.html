@@ -3765,6 +3765,35 @@ header.topbar > nav.nav > .navlinks > a:focus-visible{
     }
   }
 </style>  
+ <style>
+  /* 清除备案区外层容器的底部留白 */
+  footer:has(.gy-filing),
+  footer :has(.gy-filing) {
+    padding-bottom: 0 !important;
+    margin-bottom: 0 !important;
+    min-height: 0 !important;
+  }
+
+  /* 最底部仅保留 8px 呼吸空间 */
+  footer:has(.gy-filing) {
+    padding-bottom: 8px !important;
+  }
+
+  .gy-filing {
+    margin-bottom: 0 !important;
+    padding-bottom: 0 !important;
+    line-height: 1 !important;
+  }
+
+  .gy-filing .gy-filing__link {
+    min-height: 24px !important;
+    margin-bottom: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    line-height: 1.5 !important;
+    vertical-align: bottom !important;
+  }
+</style> 
   
 </head>
 
