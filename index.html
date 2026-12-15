@@ -3702,6 +3702,69 @@ header.topbar > nav.nav > .navlinks > a:focus-visible{
   }
 }
 </style>
+
+<style>
+  /* 收紧含备案号的页脚底部留白 */
+  footer:has(.gy-filing) {
+    padding-bottom: 12px !important;
+  }
+
+  /* 备案区：取消原有底部内边距 */
+  .gy-filing {
+    width: 100%;
+    margin: 12px auto 0 !important;
+    padding: 0 16px !important;
+    text-align: center;
+  }
+
+  /* 短金线：缩小与备案号之间的距离 */
+  .gy-filing__rule {
+    width: 76px !important;
+    height: 1px;
+    margin: 0 auto 6px !important;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(197, 173, 120, 0.38),
+      transparent
+    ) !important;
+  }
+
+  /* 备案号：更克制的颜色、字号与高度 */
+  .gy-filing .gy-filing__link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 28px !important;
+    margin: 0 !important;
+    padding: 2px 8px !important;
+    border: 1px solid transparent;
+    color: #b6ad98 !important;
+    font-size: 12px !important;
+    font-weight: 400;
+    line-height: 1.5 !important;
+    letter-spacing: 0.03em !important;
+    text-decoration: none !important;
+    vertical-align: top;
+  }
+
+  .gy-filing .gy-filing__link:hover {
+    color: #dfcfaa !important;
+    border-color: rgba(197, 173, 120, 0.18);
+    background-color: rgba(255, 255, 255, 0.025);
+  }
+
+  @media (max-width: 600px) {
+    footer:has(.gy-filing) {
+      padding-bottom: 10px !important;
+    }
+
+    .gy-filing {
+      margin-top: 10px !important;
+      padding-bottom: 0 !important;
+    }
+  }
+</style>  
   
 </head>
 
