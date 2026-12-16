@@ -286,6 +286,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+    outputs:
+      baidu_result: ${{ steps.submit.outputs.baidu_result }}
+      baidu_pending: ${{ steps.submit.outputs.baidu_pending }}
+      baidu_received: ${{ steps.submit.outputs.baidu_received }}
+      indexnow_pending: ${{ steps.submit.outputs.indexnow_pending }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -332,12 +337,14 @@ jobs:
           fi
           cp state.json "$RUNNER_TEMP/seo-original.json"
       - name: Submit changed URLs and retry pending Baidu quota
+        id: submit
         shell: bash
         env:
           BAIDU_PUSH_TOKEN: ${{ secrets.BAIDU_PUSH_TOKEN }}
         run: |
           python3 - <<'NOTIFY_PY'
           import json, os, re, sys
+          from http.client import HTTPException
           from pathlib import Path
           from urllib.request import Request, build_opener, HTTPRedirectHandler
           from urllib.parse import urlencode, urlsplit
@@ -359,13 +366,16 @@ jobs:
                   return None
           opener = build_opener(NoRedirect())
           def request(url, data=None, kind="text/plain"):
+              host = urlsplit(url).hostname
+              baidu = host == "data.zz.baidu.com"
               try:
-                  req = Request(url, data=data, headers={"Content-Type": kind, "User-Agent": "GaoyuanWebsitePublisher/1.0"})
-                  with opener.open(req, timeout=12) as r:
-                      return r.status, r.read(65536)
-              except HTTPError as e:
-                  return e.code, e.read(65536)
-              except (URLError, TimeoutError, OSError) as e:
+                  req = Request(url, data=data, headers={"Content-Type": kind, "User-Agent": "Gao-Yuan-Site-Update-Notifier/1.0" if baidu else "GaoyuanWebsitePublisher/1.0"})
+                  try:
+                      with opener.open(req, timeout=40 if baidu else 12) as r:
+                          return r.status, r.read(65536)
+                  except HTTPError as e:
+                      return e.code, e.read(65536)
+              except (URLError, TimeoutError, OSError, HTTPException) as e:
                   # 绝不打印可能包含百度 token 的请求 URL。
                   reason = e.reason if isinstance(e, URLError) else e
                   errno = getattr(reason, "errno", None)
@@ -384,6 +394,13 @@ jobs:
           def report(msg):
               print(msg)
               with SUMMARY.open("a", encoding="utf-8") as f: f.write(msg + "\n\n")
+          def warn(msg):
+              print("::warning::" + msg)
+              report(msg)
+          def output(name, value):
+              if os.environ.get("GITHUB_OUTPUT"):
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                      f.write(f"{name}={value}\n")
           def main():
               report("## 搜索引擎传播报告")
               bad = False
@@ -417,38 +434,73 @@ jobs:
               report(f"IndexNow：本次接收 {count} 条（含更新及下线通知）；待推送 {len(pending('indexnow')) + sum(u not in manifest for u in state['indexnow'])} 条。" + (" 返回 202，密钥验证待完成。" if validation else ""))
               for u in list(state["baidu"]):
                   if u not in manifest: state["baidu"].pop(u)
-              token = os.environ.get("BAIDU_PUSH_TOKEN", "")
+              token = os.environ.get("BAIDU_PUSH_TOKEN", "").strip()
               count = 0
               remaining = None
               todo = pending("baidu")
+              baidu_result = "已确认全部网址"
               # 逐条确认，不猜测部分成功对应的网址，配额不足即停止。
               if todo and not token:
                   report("百度：缺少 BAIDU_PUSH_TOKEN，保留待推送网址。")
                   bad = True
+                  baidu_result = "密钥未配置，待处理"
               elif todo:
                   # 百度普通收录官方 API 地址使用 HTTP；提交的网站网址仍使用 HTTPS。
-                  endpoint = "http://data.zz.baidu.com/urls?" + urlencode({"site":BASE,"token":token})
+                  def endpoint(site):
+                      return "http://data.zz.baidu.com/urls?" + urlencode({"site":site,"token":token})
+                  site = BASE
+                  baidu_result = "分批补推中"
                   for u in todo[:25]:
-                      status, body = request(endpoint, u.encode())
+                      payload = (u + "\n").encode()
+                      status, body = request(endpoint(site), payload, "text/plain; charset=utf-8")
                       data = decode(body)
                       if not isinstance(data, dict): data = {}
+                      # 仅在百度明确拒绝站点格式时，按原成功工作流尝试裸域名一次。
+                      if data.get("error") == 400 and str(data.get("message", "")).strip().lower() == "site init fail" and site == BASE:
+                          site = urlsplit(BASE).netloc
+                          report("百度：接口明确拒绝完整站点格式，改用裸域名重试一次。")
+                          status, body = request(endpoint(site), payload, "text/plain; charset=utf-8")
+                          data = decode(body)
+                          if not isinstance(data, dict): data = {}
                       value = data.get("remain")
-                      if isinstance(value, int): remaining = value
-                      if status == 200 and data.get("success") == 1:
+                      if type(value) is int and value >= 0: remaining = value
+                      if status == 200 and type(data.get("success")) is int and data["success"] == 1 and not data.get("error"):
                           state["baidu"][u] = manifest[u]
                           count += 1
                           save()
                       else:
                           msg = str(data.get("message", "")).lower()
-                          if remaining == 0 or "quota" in msg or "配额" in msg or "limit" in msg:
-                              report("百度：本次可用配额已耗尽或已达到接口限制，剩余网址将在每日定时任务中补推。")
+                          err = data.get("error")
+                          err_info = f"；百度错误码 {err}" if type(err) is int else ""
+                          if remaining == 0 or "quota" in msg or "配额" in msg:
+                              baidu_result = "当日配额不足，自动补推"
+                              warn("百度：当日可用配额已耗尽，剩余网址将在每日任务中补推。")
+                          elif status in (0, 408, 429) or 500 <= status <= 599:
+                              baidu_result = "接口暂时不可用，自动重试"
+                              warn(f"百度：接口暂时不可用（{'连接异常' if status == 0 else 'HTTP '+str(status)}{err_info}）；此次网址未确认，保留队列，下次自动重试。")
                           else:
-                              report(f"百度：HTTP {status}，本次网址未确认，保留队列。")
+                              # 只显示有限的已知错误类别，避免返回密钥或完整请求 URL。
+                              category = next((label for term, label in (("token", "密钥错误"), ("site init fail", "站点格式未获接受"), ("not same site", "网址不属于已验证站点"), ("not found", "站点或接口未找到"), ("unauthorized", "未授权"), ("forbidden", "访问被拒绝")) if term in msg), "未获有效接收确认")
+                              baidu_result = "接口拒绝，需检查配置"
+                              report(f"百度：HTTP {status}{err_info}；{category}；本次网址未确认，保留队列。")
                               bad = True
                           break
-                      if remaining == 0: break
+                      if remaining == 0:
+                          baidu_result = "当日配额不足，自动补推"
+                          break
+                      if type(value) is not int or value < 0:
+                          baidu_result = "接口未返回配额，自动补推"
+                          warn("百度：本次网址已确认，但未返回剩余配额，暂停本次继续提交。")
+                          break
               save()
-              report(f"百度：本次接收 {count} 条；待推送 {len(pending('baidu'))} 条；当前剩余配额：" + (str(remaining) if remaining is not None else "未知") + "。")
+              baidu_pending = len(pending('baidu'))
+              if baidu_pending == 0: baidu_result = "已确认全部网址"
+              report(f"百度：本次接收 {count} 条；待推送 {baidu_pending} 条；当前剩余配额：" + (str(remaining) if remaining is not None else "未知") + "。")
+              report(f"百度推送状态：{baidu_result}。")
+              output("baidu_result", baidu_result)
+              output("baidu_pending", baidu_pending)
+              output("baidu_received", count)
+              output("indexnow_pending", len(pending('indexnow')) + sum(u not in manifest for u in state['indexnow']))
               report("接口接收表示已发送网址通知，不代表已经被搜索引擎收录或获得排名。")
               return 1 if bad else 0
           if __name__ == "__main__":
@@ -479,6 +531,10 @@ jobs:
           PAGES: ${{ needs.pages.result }}
           GZ: ${{ needs.guangzhou.result }}
           NOTIFY: ${{ needs.notify.result }}
+          BAIDU_RESULT: ${{ needs.notify.outputs.baidu_result }}
+          BAIDU_PENDING: ${{ needs.notify.outputs.baidu_pending }}
+          BAIDU_RECEIVED: ${{ needs.notify.outputs.baidu_received }}
+          INDEXNOW_PENDING: ${{ needs.notify.outputs.indexnow_pending }}
           DEPLOY: ${{ needs.build.outputs.deploy }}
           REV: ${{ needs.build.outputs.revision }}
         shell: bash
@@ -489,7 +545,12 @@ jobs:
             echo "- Sitemap 构建：$BUILD"
             echo "- 海外 GitHub Pages：$PAGES"
             echo "- 广州发布：$GZ"
-            echo "- 发布核验与搜索引擎推送：$NOTIFY"
+            echo "- 发布核验及推送任务：$NOTIFY"
+            echo "- 百度：${BAIDU_RESULT:-未能完成核查}；本次接收：${BAIDU_RECEIVED:-未知}；待推送：${BAIDU_PENDING:-未知}"
+            echo "- IndexNow 待推送：${INDEXNOW_PENDING:-未知}"
+            if [[ -n "$BAIDU_PENDING" && "$BAIDU_PENDING" != 0 ]]; then
+              echo '- 百度队列尚未清空；网站发布成功不代表百度通知全部完成。'
+            fi
             if [[ "$DEPLOY" == false ]]; then
               echo '- 本次只是定时核验和补推，两地已经是本次版本，无需重新发布。'
             fi
