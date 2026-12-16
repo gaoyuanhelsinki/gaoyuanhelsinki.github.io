@@ -1,0 +1,63 @@
+name: Deploy to Guangzhou
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guangzhou-website-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+
+    steps:
+      - name: Checkout website
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Secure incremental deployment
+        env:
+          GZ_CONFIG: ${{ secrets.GUANGZHOU_DEPLOY_CONFIG }}
+        run: |
+          set -euo pipefail
+
+          SSH_DIR="$RUNNER_TEMP/gaoyuan-ssh"
+          install -d -m 700 "$SSH_DIR"
+
+          printf '%s' "$GZ_CONFIG" | base64 --decode > "$SSH_DIR/bundle"
+          head -n 1 "$SSH_DIR/bundle" > "$SSH_DIR/known_hosts"
+          tail -n +2 "$SSH_DIR/bundle" > "$SSH_DIR/key"
+          rm -f "$SSH_DIR/bundle"
+          chmod 600 "$SSH_DIR/key"
+
+          SSH_CMD="ssh -i $SSH_DIR/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
+          $SSH_CMD gydeploy@43.136.85.221 ping
+
+          rsync -rtzc \
+            --compress-level=3 \
+            --partial \
+            --delete-delay \
+            --timeout=120 \
+            --exclude='.*' \
+            --exclude='/CNAME' \
+            --exclude='/README.md' \
+            --exclude='/_config.yml' \
+            -e "$SSH_CMD" \
+            ./ gydeploy@43.136.85.221::site/
+
+          REV=$(git rev-parse HEAD)
+          $SSH_CMD gydeploy@43.136.85.221 "publish $REV"
+
+          rm -rf "$SSH_DIR"
