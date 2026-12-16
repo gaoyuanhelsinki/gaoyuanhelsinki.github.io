@@ -1,63 +1,495 @@
-name: Deploy to Guangzhou
-
+name: Publish Website and SEO
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-
+  schedule:
+    # 每天北京时间 01:17，补推积压网址；必要时补做失败的部署。
+    - cron: '17 17 * * *'
 permissions:
   contents: read
-
 concurrency:
   group: guangzhou-website-deployment
   cancel-in-progress: false
-
 jobs:
-  deploy:
+  build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 65
-
+    timeout-minutes: 15
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      revision: ${{ steps.plan.outputs.revision }}
     steps:
-      - name: Checkout website
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Secure incremental deployment
-        env:
-          GZ_CONFIG: ${{ secrets.GUANGZHOU_DEPLOY_CONFIG }}
+      - name: Build one static release and update sitemap
+        shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'BUILD_PY'
+          import hashlib, json, os, re, shutil, subprocess, xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import quote, unquote, urlsplit, urljoin
 
+          ROOT = Path.cwd()
+          SITE = Path(os.environ["RUNNER_TEMP"]) / "website"
+          META = Path(os.environ["RUNNER_TEMP"]) / "seo"
+          BASE = "https://gaoyuanhelsinki.cn"
+          NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
+          HREF = "http://www.w3.org/1999/xhtml"
+          TAG = lambda name: f"{{{NS}}}{name}"
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def jsonwrite(path, data):
+              path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          class Page(HTMLParser):
+              def __init__(self, path):
+                  super().__init__(convert_charrefs=True)
+                  self.noindex = False
+                  self.title = False
+                  self.canonical = None
+                  self.feed(path.read_text(encoding="utf-8", errors="replace"))
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "title":
+                      self.title = True
+                  if tag == "meta" and (attrs.get("name") or "").lower() in {"robots", "googlebot", "bingbot", "baiduspider"}:
+                      if re.search(r"\b(noindex|none)\b", attrs.get("content") or "", re.I):
+                          self.noindex = True
+                  if tag == "link" and "canonical" in (attrs.get("rel") or "").lower().split():
+                      self.canonical = attrs.get("href")
+          def natural(path):
+              p = path.as_posix()
+              if p == "index.html": return BASE + "/"
+              if p.endswith("/index.html"): return BASE + "/" + quote(p[:-10], safe="/")
+              return BASE + "/" + quote(p, safe="/")
+          def path_for(url):
+              u = urlsplit(url)
+              if u.scheme != "https" or u.netloc != "gaoyuanhelsinki.cn" or u.query or u.fragment:
+                  return None
+              p = unquote(u.path).lstrip("/")
+              if any(x in {".", ".."} for x in p.split("/")): return None
+              if not p or p.endswith("/"): p += "index.html"
+              return Path(p)
+          def is_page(path):
+              return path.suffix.lower() in {".html", ".htm"}
+          def excluded(path):
+              return any(p.startswith(".") for p in path.parts) or path.as_posix() in {"README.md", "_config.yml", "site-release.json"}
+          def verification(path):
+              name = path.name.lower()
+              return name == "404.html" or re.match(r"^(baidu_verify|bytedanceverify|google[0-9a-f]+\.html|sogou|360verify|bingverify|msvalidate|mp_verify|verification|verify[_-])", name) is not None
+
+          SITE.mkdir(parents=True, exist_ok=True)
+          META.mkdir(parents=True, exist_ok=True)
+          tracked = [Path(os.fsdecode(x)) for x in git("ls-files", "-z").split(b"\0") if x]
+          for p in tracked:
+              if excluded(p): continue
+              source = ROOT / p
+              if source.is_symlink() or not source.is_file(): raise RuntimeError(f"Unsupported tracked entry: {p}")
+              target = SITE / p
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(source, target)
+          old = SITE / "sitemap.xml"
+          if not old.is_file(): raise RuntimeError("Source sitemap.xml is missing")
+          for _, (prefix, uri) in ET.iterparse(old, events=["start-ns"]):
+              if prefix not in {"xml", "xmlns"} and not re.fullmatch(r"ns\d+", prefix):
+                  ET.register_namespace(prefix, uri)
+          ET.register_namespace("", NS)
+          tree = ET.parse(old)
+          root = tree.getroot()
+          if root.tag != TAG("urlset"): raise RuntimeError("Expected sitemap urlset; aborting")
+          manifest = {}
+          seen_paths = set()
+          def put(url, path, node=None):
+              if url in manifest or path in seen_paths: return
+              if node is None:
+                  node = ET.SubElement(root, TAG("url"))
+                  ET.SubElement(node, TAG("loc")).text = url
+              lastmod = node.find(TAG("lastmod"))
+              if lastmod is None: lastmod = ET.SubElement(node, TAG("lastmod"))
+              lastmod.text = git("log", "-1", "--format=%cs", "--", str(path)).decode().strip()
+              data = (SITE / path).read_bytes()
+              # 包含 sitemap 元数据的变化，也会重新通知搜索引擎。
+              manifest[url] = sha(data + b"\0" + ET.tostring(node, encoding="utf-8"))
+              seen_paths.add(path)
+          # 先保留原有 URL 顺序及 hreflang/image 等扩展信息。
+          for node in list(root):
+              if node.tag != TAG("url"): continue
+              loc = (node.findtext(TAG("loc")) or "").strip()
+              p = path_for(loc)
+              if p is None:
+                  raise RuntimeError(f"Unexpected non-canonical sitemap URL: {loc}")
+              if not (SITE / p).is_file():
+                  # 支持省略末尾斜杠的历史 URL。
+                  if (SITE / p / "index.html").is_file(): p = p / "index.html"
+                  else:
+                      root.remove(node)
+                      print(f"Removed missing sitemap entry: {loc}")
+                      continue
+              if p in seen_paths or loc in manifest or (is_page(p) and Page(SITE / p).noindex) or verification(p):
+                  root.remove(node)
+                  continue
+              put(loc, p, node)
+          # 自动发现新 HTML 页面，跳过搜索引擎验证文件、404、noindex 和非规范副本。
+          for p in sorted(tracked):
+              if excluded(p) or p in seen_paths or not is_page(p) or verification(p): continue
+              parsed = Page(SITE / p)
+              if not parsed.title or parsed.noindex: continue
+              url = natural(p)
+              if parsed.canonical:
+                  candidate = urljoin(url, parsed.canonical)
+                  if candidate != url:
+                      if path_for(candidate) != p: continue
+                      url = candidate
+              put(url, p)
+          if BASE + "/" not in manifest: raise RuntimeError("Homepage missing from sitemap")
+          if not manifest: raise RuntimeError("Empty sitemap")
+          ET.indent(tree, space="  ")
+          tree.write(old, encoding="utf-8", xml_declaration=True)
+          # 重复构建必须得到完全相同的 sitemap 和 manifest。
+          jsonwrite(META / "manifest.json", manifest)
+          rev = git("rev-parse", "HEAD").decode().strip()
+          release = {"revision": rev, "sitemap_sha256": sha(old.read_bytes()), "urls": len(manifest)}
+          jsonwrite(SITE / "site-release.json", release)
+          jsonwrite(META / "site-release.json", release)
+          print(f"Revision {rev}: {len(manifest)} canonical URLs")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"## Sitemap 构建\n- 版本：`{rev}`\n- 规范网址：{len(manifest)}\n- 文件：`sitemap.xml`（保留原有扩展元数据）\n")
+          BUILD_PY
+          cat > "$RUNNER_TEMP/seo/check.sh" <<'CHECK_SH'
+          #!/bin/bash
+          set -euo pipefail
+          expected="$1"
+          base=https://gaoyuanhelsinki.cn
+          rev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$expected")
+          hash=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sitemap_sha256"])' "$expected")
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          for route in public guangzhou; do
+            args=()
+            if [[ "$route" == guangzhou ]]; then
+              args+=(--resolve gaoyuanhelsinki.cn:443:43.136.85.221)
+            fi
+            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache' "$base/site-release.json?v=$rev" -o "$tmp/release"
+            python3 - "$expected" "$tmp/release" <<'PY'
+          import json,sys
+          a,b=(json.load(open(p)) for p in sys.argv[1:])
+          assert a == b, "Published release does not match expected release"
+          PY
+            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache' "$base/sitemap.xml?v=$rev" -o "$tmp/sitemap"
+            [[ "$(sha256sum "$tmp/sitemap" | cut -d' ' -f1)" == "$hash" ]]
+            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" "$base/" -o /dev/null
+            echo "$route: release, sitemap and homepage verified"
+          done
+          CHECK_SH
+      - name: Decide whether to deploy
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev=$(git rev-parse HEAD)
+          latest=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$rev" != "$latest" ]]; then
+            echo "main has moved; let a newer workflow handle deployment."
+            exit 1
+          fi
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && bash "$RUNNER_TEMP/seo/check.sh" "$RUNNER_TEMP/seo/site-release.json"; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Both endpoints already serve this release; retry notifications only." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seo-metadata
+          path: ${{ runner.temp }}/seo/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.deploy == 'true'
+        with:
+          name: guangzhou-website
+          path: ${{ runner.temp }}/website/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.plan.outputs.deploy == 'true'
+        with:
+          path: ${{ runner.temp }}/website/
+  pages:
+    name: Publish overseas (GitHub Pages)
+    needs: build
+    if: needs.build.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the generated site
+        id: deployment
+        uses: actions/deploy-pages@v4
+  guangzhou:
+    name: Publish Guangzhou (SSH incremental sync)
+    needs: build
+    if: needs.build.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: guangzhou-website
+          path: site
+      - name: Push and publish through the existing restricted account
+        shell: bash
+        env:
+          GZ_CONFIG: ${{ secrets.GUANGZHOU_DEPLOY_CONFIG }}
+          REV: ${{ needs.build.outputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          test -s site/index.html
+          test -s site/sitemap.xml
           SSH_DIR="$RUNNER_TEMP/gaoyuan-ssh"
           install -d -m 700 "$SSH_DIR"
-
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          umask 077
           printf '%s' "$GZ_CONFIG" | base64 --decode > "$SSH_DIR/bundle"
           head -n 1 "$SSH_DIR/bundle" > "$SSH_DIR/known_hosts"
           tail -n +2 "$SSH_DIR/bundle" > "$SSH_DIR/key"
           rm -f "$SSH_DIR/bundle"
           chmod 600 "$SSH_DIR/key"
-
           SSH_CMD="ssh -i $SSH_DIR/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
-
           $SSH_CMD gydeploy@43.136.85.221 ping
-
-          rsync -rtzc \
-            --compress-level=3 \
-            --partial \
-            --delete-delay \
-            --timeout=120 \
-            --exclude='.*' \
-            --exclude='/CNAME' \
-            --exclude='/README.md' \
-            --exclude='/_config.yml' \
-            -e "$SSH_CMD" \
-            ./ gydeploy@43.136.85.221::site/
-
-          REV=$(git rev-parse HEAD)
+          rsync -rtzc --compress-level=3 --partial --delete-delay --timeout=120 --exclude='.*' --exclude='/CNAME' --exclude='/README.md' --exclude='/_config.yml' -e "$SSH_CMD" site/ gydeploy@43.136.85.221::site/
           $SSH_CMD gydeploy@43.136.85.221 "publish $REV"
+  notify:
+    name: Verify release and notify search engines
+    needs: [build, pages, guangzhou]
+    if: >-
+      ${{ always() && !cancelled() && needs.build.result == 'success' &&
+      ((needs.build.outputs.deploy == 'true' && needs.pages.result == 'success' && needs.guangzhou.result == 'success') ||
+      (needs.build.outputs.deploy == 'false' && needs.pages.result == 'skipped' && needs.guangzhou.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: seo-metadata
+          path: seo
+      - name: Verify public endpoint and Guangzhou origin
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if bash seo/check.sh seo/site-release.json; then
+              echo '## 发布核验' >> "$GITHUB_STEP_SUMMARY"
+              echo '公开域名和广州源站均返回本次版本、正确 Sitemap 和可访问首页。' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [[ "$attempt" != 6 ]]; then sleep 20; fi
+          done
+          echo '## 发布核验：未通过（可能是 CDN 缓存尚未更新）；停止搜索推送。' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - name: Load durable notification progress
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'website-seo[bot]'
+          git config user.email 'website-seo[bot]@users.noreply.github.com'
+          ref=refs/heads/seo-state
+          # 不改动 main，避免机器人提交导致发布循环。
+          if git ls-remote --exit-code origin "$ref" > "$RUNNER_TEMP/seo-ref"; then
+            git fetch --no-tags origin "$ref"
+            git rev-parse FETCH_HEAD > "$RUNNER_TEMP/state-parent"
+            git show FETCH_HEAD:state.json > state.json
+          else
+            code=$?
+            [[ "$code" == 2 ]] || exit "$code"
+            printf '%s\n' '{"baidu": {}, "indexnow": {}}' > state.json
+            blob=$(git hash-object -w state.json)
+            tree=$(printf '100644 blob %s\tstate.json\n' "$blob" | git mktree)
+            commit=$(git commit-tree "$tree" -m 'Initialize SEO submission state')
+            git push origin "$commit:$ref"
+            printf '%s\n' "$commit" > "$RUNNER_TEMP/state-parent"
+          fi
+          cp state.json "$RUNNER_TEMP/seo-original.json"
+      - name: Submit changed URLs and retry pending Baidu quota
+        shell: bash
+        env:
+          BAIDU_PUSH_TOKEN: ${{ secrets.BAIDU_PUSH_TOKEN }}
+        run: |
+          python3 - <<'NOTIFY_PY'
+          import json, os, re, sys
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError, URLError
 
-          rm -rf "$SSH_DIR"
+          BASE = "https://gaoyuanhelsinki.cn"
+          KEY = "1bceb95f407d452b8163d392f759aad1"
+          MANIFEST = Path("seo/manifest.json")
+          STATE = Path("state.json")
+          SUMMARY = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          manifest = json.loads(MANIFEST.read_text())
+          state = json.loads(STATE.read_text())
+          for engine in ("baidu", "indexnow"):
+              assert isinstance(state.get(engine), dict), "Invalid SEO state"
+              assert all(u.startswith(BASE + "/") and re.fullmatch(r"[0-9a-f]{64}", h) for u,h in state[engine].items())
+          assert all(u.startswith(BASE + "/") and re.fullmatch(r"[0-9a-f]{64}", h) for u,h in manifest.items())
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = build_opener(NoRedirect())
+          def request(url, data=None, kind="text/plain"):
+              try:
+                  req = Request(url, data=data, headers={"Content-Type": kind, "User-Agent": "GaoyuanWebsitePublisher/1.0"})
+                  with opener.open(req, timeout=12) as r:
+                      return r.status, r.read(65536)
+              except HTTPError as e:
+                  return e.code, e.read(65536)
+              except (URLError, TimeoutError, OSError):
+                  # 绝不打印可能包含百度 token 的请求 URL。
+                  return 0, b""
+          def decode(data):
+              try: return json.loads(data)
+              except (ValueError, UnicodeError): return {}
+          def pending(engine):
+              return [u for u,h in manifest.items() if state[engine].get(u) != h]
+          def save():
+              tmp = STATE.with_suffix(".tmp")
+              tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              tmp.replace(STATE)
+          def report(msg):
+              print(msg)
+              with SUMMARY.open("a", encoding="utf-8") as f: f.write(msg + "\n\n")
+          def main():
+              report("## 搜索引擎传播报告")
+              bad = False
+              todo = pending("indexnow")
+              removed = [u for u in state["indexnow"] if u not in manifest]
+              count = 0
+              validation = False
+              if todo or removed:
+                  status, body = request(BASE + "/" + KEY + ".txt")
+                  if status != 200 or body.decode("utf-8", errors="replace").strip() != KEY:
+                      report("IndexNow：公开验证文件缺失或尚未生效，保留待推送队列。")
+                      bad = True
+                  else:
+                      urls = todo + removed
+                      for i in range(0, len(urls), 1000):
+                          batch = urls[i:i+1000]
+                          status, _ = request("https://api.indexnow.org/indexnow", json.dumps({
+                              "host": "gaoyuanhelsinki.cn", "key": KEY,
+                              "keyLocation": BASE + "/" + KEY + ".txt", "urlList": batch
+                          }).encode(), "application/json; charset=utf-8")
+                          if status not in (200, 202):
+                              report(f"IndexNow：HTTP {status}，未确认网址保留等待重试。")
+                              bad = True
+                              break
+                          validation |= status == 202
+                          for u in batch:
+                              if u in manifest: state["indexnow"][u] = manifest[u]
+                              else: state["indexnow"].pop(u, None)
+                          count += len(batch)
+                          save()
+              report(f"IndexNow：本次接收 {count} 条（含更新及下线通知）；待推送 {len(pending('indexnow')) + sum(u not in manifest for u in state['indexnow'])} 条。" + (" 返回 202，密钥验证待完成。" if validation else ""))
+              for u in list(state["baidu"]):
+                  if u not in manifest: state["baidu"].pop(u)
+              token = os.environ.get("BAIDU_PUSH_TOKEN", "")
+              count = 0
+              remaining = None
+              todo = pending("baidu")
+              # 逐条确认，不猜测部分成功对应的网址，配额不足即停止。
+              if todo and not token:
+                  report("百度：缺少 BAIDU_PUSH_TOKEN，保留待推送网址。")
+                  bad = True
+              elif todo:
+                  endpoint = "https://data.zz.baidu.com/urls?" + urlencode({"site":BASE,"token":token})
+                  for u in todo[:25]:
+                      status, body = request(endpoint, u.encode())
+                      data = decode(body)
+                      if not isinstance(data, dict): data = {}
+                      value = data.get("remain")
+                      if isinstance(value, int): remaining = value
+                      if status == 200 and data.get("success") == 1:
+                          state["baidu"][u] = manifest[u]
+                          count += 1
+                          save()
+                      else:
+                          msg = str(data.get("message", "")).lower()
+                          if remaining == 0 or "quota" in msg or "配额" in msg or "limit" in msg:
+                              report("百度：本次可用配额已耗尽或已达到接口限制，剩余网址将在每日定时任务中补推。")
+                          else:
+                              report(f"百度：HTTP {status}，本次网址未确认，保留队列。")
+                              bad = True
+                          break
+                      if remaining == 0: break
+              save()
+              report(f"百度：本次接收 {count} 条；待推送 {len(pending('baidu'))} 条；当前剩余配额：" + (str(remaining) if remaining is not None else "未知") + "。")
+              report("接口接收表示已发送网址通知，不代表已经被搜索引擎收录或获得排名。")
+              return 1 if bad else 0
+          if __name__ == "__main__":
+              sys.exit(main())
+          NOTIFY_PY
+      - name: Save acknowledged URLs even if an API failed
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/state-parent" || ! -f "$RUNNER_TEMP/seo-original.json" ]]; then exit 0; fi
+          if cmp -s state.json "$RUNNER_TEMP/seo-original.json"; then exit 0; fi
+          parent=$(cat "$RUNNER_TEMP/state-parent")
+          blob=$(git hash-object -w state.json)
+          tree=$(printf '100644 blob %s\tstate.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -p "$parent" -m 'Record search engine submission acknowledgements')
+          git push origin "$commit:refs/heads/seo-state"
+  report:
+    name: Final publication report
+    needs: [build, pages, guangzhou, notify]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Summarize every stage
+        env:
+          BUILD: ${{ needs.build.result }}
+          PAGES: ${{ needs.pages.result }}
+          GZ: ${{ needs.guangzhou.result }}
+          NOTIFY: ${{ needs.notify.result }}
+          DEPLOY: ${{ needs.build.outputs.deploy }}
+          REV: ${{ needs.build.outputs.revision }}
+        shell: bash
+        run: |
+          {
+            echo '## 网站发布与传播总报告'
+            echo "- 源版本：\`$REV\`"
+            echo "- Sitemap 构建：$BUILD"
+            echo "- 海外 GitHub Pages：$PAGES"
+            echo "- 广州发布：$GZ"
+            echo "- 发布核验与搜索引擎推送：$NOTIFY"
+            if [[ "$DEPLOY" == false ]]; then
+              echo '- 本次只是定时核验和补推，两地已经是本次版本，无需重新发布。'
+            fi
+            echo '- 百度及 IndexNow 的本次接收数、待推送数，见本次运行的传播报告。'
+            echo '- [网站](https://gaoyuanhelsinki.cn/) · [Sitemap](https://gaoyuanhelsinki.cn/sitemap.xml)'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$BUILD" != success || "$NOTIFY" != success ]]; then exit 1; fi
+          if [[ "$DEPLOY" == true && ( "$PAGES" != success || "$GZ" != success ) ]]; then exit 1; fi
