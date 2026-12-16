@@ -1,5 +1,16 @@
 {
-  "baidu": {},
+  "baidu": {
+    "https://gaoyuanhelsinki.cn/": "080e33d2e1b8164ac85141f5511b3a22c2f505ca38a3c3bc6bc7a3b44ce0b554",
+    "https://gaoyuanhelsinki.cn/research/": "babbe01ad81ede20387e89f8bd30c365ac07e9c11145100af1d6ec2790856cbd",
+    "https://gaoyuanhelsinki.cn/research/laozi-norway/": "d781ac0d9a042f9bb60e9e1e8078989ef43b3f5797cb6a12596222c74347814a",
+    "https://gaoyuanhelsinki.cn/research/laozi-iceland/": "a8e1facb7c1ff0e6a5065e40c6a0a2264244a2f0701770c9dfd7dfa5d29672fd",
+    "https://gaoyuanhelsinki.cn/research/laozi-finland/": "d7c06b688c8bf9c42c537f54d80c812ccb0d1b9b65ec8fb2972f407fef26b4e1",
+    "https://gaoyuanhelsinki.cn/research/arctic-corridor-icelandic-literature/": "84379aec1c8a97d69750bba98c64b2b3b36643813a77af30b70ab932eadedadc",
+    "https://gaoyuanhelsinki.cn/research/confucianism-finland/": "8d33c20149fc6e11ec5328c93201eac0318961fd9c69ead1e64312e4ec009c33",
+    "https://gaoyuanhelsinki.cn/research/plato-emotions/": "0c5371ed070c137f53f581e4d91f725d7f052527c29a30c6aa31d240d11d58a8",
+    "https://gaoyuanhelsinki.cn/research/aristotle-emotions/": "3bb2a0a776415f00d0a21bc08c01a07dabd601ff66a37fb6604cfcae34823ae8",
+    "https://gaoyuanhelsinki.cn/research/political-passions/": "bca607008096ac8c501e8de1ede703f36a7f5292d4e9e6276e18e4db99cde92d"
+  },
   "indexnow": {
     "https://gaoyuanhelsinki.cn/": "080e33d2e1b8164ac85141f5511b3a22c2f505ca38a3c3bc6bc7a3b44ce0b554",
     "https://gaoyuanhelsinki.cn/research/": "babbe01ad81ede20387e89f8bd30c365ac07e9c11145100af1d6ec2790856cbd",
