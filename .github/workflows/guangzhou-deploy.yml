@@ -340,7 +340,7 @@ jobs:
           import json, os, re, sys
           from pathlib import Path
           from urllib.request import Request, build_opener, HTTPRedirectHandler
-          from urllib.parse import urlencode
+          from urllib.parse import urlencode, urlsplit
           from urllib.error import HTTPError, URLError
 
           BASE = "https://gaoyuanhelsinki.cn"
@@ -365,8 +365,12 @@ jobs:
                       return r.status, r.read(65536)
               except HTTPError as e:
                   return e.code, e.read(65536)
-              except (URLError, TimeoutError, OSError):
+              except (URLError, TimeoutError, OSError) as e:
                   # 绝不打印可能包含百度 token 的请求 URL。
+                  reason = e.reason if isinstance(e, URLError) else e
+                  errno = getattr(reason, "errno", None)
+                  report(f"{urlsplit(url).hostname}：连接异常 {type(reason).__name__}"
+                         + (f" (errno={errno})" if isinstance(errno, int) else "") + "，未收到有效 HTTP 响应。")
                   return 0, b""
           def decode(data):
               try: return json.loads(data)
@@ -422,7 +426,8 @@ jobs:
                   report("百度：缺少 BAIDU_PUSH_TOKEN，保留待推送网址。")
                   bad = True
               elif todo:
-                  endpoint = "https://data.zz.baidu.com/urls?" + urlencode({"site":BASE,"token":token})
+                  # 百度普通收录官方 API 地址使用 HTTP；提交的网站网址仍使用 HTTPS。
+                  endpoint = "http://data.zz.baidu.com/urls?" + urlencode({"site":BASE,"token":token})
                   for u in todo[:25]:
                       status, body = request(endpoint, u.encode())
                       data = decode(body)
