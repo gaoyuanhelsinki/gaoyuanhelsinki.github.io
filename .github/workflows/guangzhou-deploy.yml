@@ -157,6 +157,83 @@ jobs:
           jsonwrite(META / "manifest.json", manifest)
           rev = git("rev-parse", "HEAD").decode().strip()
           release = {"revision": rev, "sitemap_sha256": sha(old.read_bytes()), "urls": len(manifest)}
+                  # 全站版权年份自动更新（北京时间）
+          from datetime import datetime, timedelta, timezone
+          copyright_year = datetime.now(timezone(timedelta(hours=8))).year
+          release["copyright_year"] = copyright_year
+
+          space = r"(?:\s|&nbsp;|&#160;|&#xa0;)*"
+          dash = r"(?:[-–—−]|&ndash;|&mdash;|&#8211;|&#8212;|&#x2013;|&#x2014;)"
+          pattern = re.compile(
+              r"((?:©|&copy;|&#169;|&#xa9;)" + space + r"2011" +
+              space + dash + space + r")((?:19|20)\d{2})(?!\d)",
+              re.I
+          )
+          protected = re.compile(
+              r"""<!--.*?-->|<(?P<tag>head|script|style|textarea|pre|code)\b[^>]*>.*?</(?P=tag)\s*>|<(?:"[^"]*"|'[^']*'|[^'">])*>""",
+              re.I | re.S
+          )
+          script = """<script id="gy-auto-copyright-year">
+          (function () {
+            function refresh() {
+              var year = new Intl.DateTimeFormat("en-US", {
+                timeZone: "Asia/Shanghai", year: "numeric"
+              }).format(new Date());
+              document.querySelectorAll("[data-gy-copyright-year]").forEach(function (el) {
+                el.textContent = year;
+              });
+            }
+            refresh();
+            window.addEventListener("pageshow", refresh);
+            document.addEventListener("visibilitychange", refresh);
+          })();
+          </script>"""
+
+          def update_copyright(html):
+              parts, start, count = [], 0, 0
+              def replace_text(chunk):
+                  nonlocal count
+                  chunk, n = pattern.subn(
+                      lambda m: m.group(1) + '<span data-gy-copyright-year>' +
+                      str(copyright_year) + '</span>', chunk
+                  )
+                  count += n
+                  return chunk
+              for token in protected.finditer(html):
+                  parts.append(replace_text(html[start:token.start()]))
+                  parts.append(token.group())
+                  start = token.end()
+              parts.append(replace_text(html[start:]))
+              result = "".join(parts)
+              if count:
+                  end = list(re.finditer(r"</body\s*>", result, re.I))
+                  pos = end[-1].start() if end else len(result)
+                  result = result[:pos] + script + "\n" + result[pos:]
+              return result, count
+
+          updated, missing = 0, []
+          for p in sorted(tracked):
+              if not is_page(p) or excluded(p) or verification(p):
+                  continue
+              target = SITE / p
+              if not target.is_file():
+                  continue
+              html = target.read_bytes().decode("utf-8")
+              result, count = update_copyright(html)
+              if count:
+                  target.write_bytes(result.encode("utf-8"))
+                  updated += 1
+              elif p in seen_paths:
+                  missing.append(str(p))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"## 全站版权年份\n- 当前年份：{copyright_year}\n")
+              f.write(f"- 已设置自动更新的网页：{updated} 个\n")
+              if missing:
+                  f.write("- 未找到原版权日期的规范网页：\n")
+                  for p in missing:
+                      f.write(f"  - {p}\n")
+
           jsonwrite(SITE / "site-release.json", release)
           jsonwrite(META / "site-release.json", release)
           print(f"Revision {rev}: {len(manifest)} canonical URLs")
