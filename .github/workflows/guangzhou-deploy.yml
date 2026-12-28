@@ -367,6 +367,9 @@ jobs:
       baidu_result: ${{ steps.submit.outputs.baidu_result }}
       baidu_pending: ${{ steps.submit.outputs.baidu_pending }}
       baidu_received: ${{ steps.submit.outputs.baidu_received }}
+      baidu_total: ${{ steps.submit.outputs.baidu_total }}
+      baidu_confirmed: ${{ steps.submit.outputs.baidu_confirmed }}
+      baidu_attempted: ${{ steps.submit.outputs.baidu_attempted }}
       indexnow_pending: ${{ steps.submit.outputs.indexnow_pending }}
     steps:
       - uses: actions/checkout@v6
@@ -515,7 +518,11 @@ jobs:
               count = 0
               remaining = None
               todo = pending("baidu")
-              baidu_result = "已确认全部网址"
+              initial_pending = len(todo)
+              new_pending = sum(u not in state["baidu"] for u in todo)
+              accepted_urls, rejected_urls = [], []
+              attempted = 0
+              baidu_result = "全部已确认，本次无新增或变更，无需重复推送"
               # 逐条确认，不猜测部分成功对应的网址，配额不足即停止。
               if todo and not token:
                   report("百度：缺少 BAIDU_PUSH_TOKEN，保留待推送网址。")
@@ -528,6 +535,7 @@ jobs:
                   site = BASE
                   baidu_result = "分批补推中"
                   for u in todo[:25]:
+                      attempted += 1
                       payload = (u + "\n").encode()
                       status, body = request(endpoint(site), payload, "text/plain; charset=utf-8")
                       data = decode(body)
@@ -541,10 +549,19 @@ jobs:
                           if not isinstance(data, dict): data = {}
                       value = data.get("remain")
                       if type(value) is int and value >= 0: remaining = value
-                      if status == 200 and type(data.get("success")) is int and data["success"] == 1 and not data.get("error"):
+                      # 仅确认明确接收、且无不合法或站点不匹配标记的单个网址。
+                      invalid = data.get("not_valid") or data.get("not_same_site")
+                      if status == 200 and type(data.get("success")) is int and data["success"] == 1 and not data.get("error") and not invalid:
                           state["baidu"][u] = manifest[u]
+                          accepted_urls.append(u)
                           count += 1
                           save()
+                      elif status == 200 and invalid and not data.get("error"):
+                          # 单条网址被拒绝时继续补推其他网址；该网址依旧留在队列，供检查修正。
+                          rejected_urls.append(u)
+                          bad = True
+                          baidu_result = "部分网址未获接收，需检查"
+                          warn("百度：单条网址被标记为无效或不属于站点，未记录接收；详见待推送清单。")
                       else:
                           msg = str(data.get("message", "")).lower()
                           err = data.get("error")
@@ -567,16 +584,32 @@ jobs:
                           break
                       if type(value) is not int or value < 0:
                           baidu_result = "接口未返回配额，自动补推"
-                          warn("百度：本次网址已确认，但未返回剩余配额，暂停本次继续提交。")
+                          warn("百度：本次响应未返回剩余配额，暂停本次继续提交；未确认网址仍保留。")
                           break
               save()
-              baidu_pending = len(pending('baidu'))
-              if baidu_pending == 0: baidu_result = "已确认全部网址"
-              report(f"百度：本次接收 {count} 条；待推送 {baidu_pending} 条；当前剩余配额：" + (str(remaining) if remaining is not None else "未知") + "。")
+              baidu_pending_urls = pending("baidu")
+              baidu_pending = len(baidu_pending_urls)
+              total = len(manifest)
+              confirmed = total - baidu_pending
+              if baidu_pending == 0 and initial_pending:
+                  baidu_result = "已确认全部网址"
+              elif rejected_urls:
+                  baidu_result = "存在被拒绝的网址，待修正及补推"
+              quota = str(remaining) if remaining is not None else ("未查询（无待推送）" if initial_pending == 0 else "未知")
+              report(f"### 百度全站接收覆盖：{confirmed}/{total}（{100 * confirmed / total:.2f}%）")
+              report(f"本次无需重复推送 {total - initial_pending} 条；新网址 {new_pending} 条；内容变更 {initial_pending - new_pending} 条；实际尝试 {attempted} 条；接口确认接收 {count} 条；待推送 {baidu_pending} 条；剩余配额：{quota}。")
               report(f"百度推送状态：{baidu_result}。")
+              if accepted_urls:
+                  report("**本次确认接收的网址**\n\n" + "\n".join(f"- {u}" for u in accepted_urls))
+              if baidu_pending_urls:
+                  report("**待推送网址（未获当前版本接收确认）**\n\n" + "\n".join(f"- {u}" + ("（接口拒绝）" if u in rejected_urls else "") for u in baidu_pending_urls))
+              report("[全站接收记录（seo-state/state.json）](https://github.com/gaoyuanhelsinki/gaoyuanhelsinki.github.io/blob/seo-state/state.json)")
               output("baidu_result", baidu_result)
               output("baidu_pending", baidu_pending)
               output("baidu_received", count)
+              output("baidu_total", total)
+              output("baidu_confirmed", confirmed)
+              output("baidu_attempted", attempted)
               output("indexnow_pending", len(pending('indexnow')) + sum(u not in manifest for u in state['indexnow']))
               report("接口接收表示已发送网址通知，不代表已经被搜索引擎收录或获得排名。")
               return 1 if bad else 0
@@ -611,6 +644,9 @@ jobs:
           BAIDU_RESULT: ${{ needs.notify.outputs.baidu_result }}
           BAIDU_PENDING: ${{ needs.notify.outputs.baidu_pending }}
           BAIDU_RECEIVED: ${{ needs.notify.outputs.baidu_received }}
+          BAIDU_TOTAL: ${{ needs.notify.outputs.baidu_total }}
+          BAIDU_CONFIRMED: ${{ needs.notify.outputs.baidu_confirmed }}
+          BAIDU_ATTEMPTED: ${{ needs.notify.outputs.baidu_attempted }}
           INDEXNOW_PENDING: ${{ needs.notify.outputs.indexnow_pending }}
           DEPLOY: ${{ needs.build.outputs.deploy }}
           REV: ${{ needs.build.outputs.revision }}
@@ -624,6 +660,7 @@ jobs:
             echo "- 广州发布：$GZ"
             echo "- 发布核验及推送任务：$NOTIFY"
             echo "- 百度：${BAIDU_RESULT:-未能完成核查}；本次接收：${BAIDU_RECEIVED:-未知}；待推送：${BAIDU_PENDING:-未知}"
+            echo "- 百度全站接收覆盖：${BAIDU_CONFIRMED:-未知}/${BAIDU_TOTAL:-未知}；本次尝试：${BAIDU_ATTEMPTED:-未知}"
             echo "- IndexNow 待推送：${INDEXNOW_PENDING:-未知}"
             if [[ -n "$BAIDU_PENDING" && "$BAIDU_PENDING" != 0 ]]; then
               echo '- 百度队列尚未清空；网站发布成功不代表百度通知全部完成。'
