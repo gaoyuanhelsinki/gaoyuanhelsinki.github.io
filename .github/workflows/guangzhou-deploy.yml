@@ -245,23 +245,36 @@ jobs:
           set -euo pipefail
           expected="$1"
           base=https://gaoyuanhelsinki.cn
-          rev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$expected")
+          # 发布标识包括实际生成的元数据（如跨年版权日期），而非仅 Git SHA。
           hash=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sitemap_sha256"])' "$expected")
+          cache_key=$(sha256sum "$expected" | cut -d' ' -f1)
+          # 每次核验均使用独立探针，避免部署前检查或上一次失败缓存旧响应。
+          probe="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s%N)"
+          query="v=$cache_key&probe=$probe"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           for route in public guangzhou; do
+            echo "Checking $route: release, sitemap and homepage"
             args=()
             if [[ "$route" == guangzhou ]]; then
               args+=(--resolve gaoyuanhelsinki.cn:443:43.136.85.221)
             fi
-            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache' "$base/site-release.json?v=$rev" -o "$tmp/release"
+            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache, no-store, max-age=0' -H 'Pragma: no-cache' "$base/site-release.json?$query" -o "$tmp/release"
             python3 - "$expected" "$tmp/release" <<'PY'
           import json,sys
           a,b=(json.load(open(p)) for p in sys.argv[1:])
-          assert a == b, "Published release does not match expected release"
+          if a != b:
+              for field in ("revision", "copyright_year", "sitemap_sha256", "urls"):
+                  if a.get(field) != b.get(field):
+                      print(f"Release mismatch: {field}: expected={a.get(field)!r}, actual={b.get(field)!r}", file=sys.stderr)
+              sys.exit("Published release does not match expected release")
           PY
-            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache' "$base/sitemap.xml?v=$rev" -o "$tmp/sitemap"
-            [[ "$(sha256sum "$tmp/sitemap" | cut -d' ' -f1)" == "$hash" ]]
+            curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" -H 'Cache-Control: no-cache, no-store, max-age=0' -H 'Pragma: no-cache' "$base/sitemap.xml?$query" -o "$tmp/sitemap"
+            actual_hash=$(sha256sum "$tmp/sitemap" | cut -d' ' -f1)
+            if [[ "$actual_hash" != "$hash" ]]; then
+              echo "$route: Sitemap hash mismatch: expected=$hash actual=$actual_hash" >&2
+              exit 1
+            fi
             curl --noproxy '*' -fsS --connect-timeout 8 --max-time 25 "${args[@]}" "$base/" -o /dev/null
             echo "$route: release, sitemap and homepage verified"
           done
@@ -383,13 +396,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
+          # 给海外 Pages / CDN 留出传播时间，失败仍然阻止搜索推送。
+          for delay in 10 20 40 60 90 120 0; do
             if bash seo/check.sh seo/site-release.json; then
               echo '## 发布核验' >> "$GITHUB_STEP_SUMMARY"
               echo '公开域名和广州源站均返回本次版本、正确 Sitemap 和可访问首页。' >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            if [[ "$attempt" != 6 ]]; then sleep 20; fi
+            if (( delay > 0 )); then sleep "$delay"; fi
           done
           echo '## 发布核验：未通过（可能是 CDN 缓存尚未更新）；停止搜索推送。' >> "$GITHUB_STEP_SUMMARY"
           exit 1
