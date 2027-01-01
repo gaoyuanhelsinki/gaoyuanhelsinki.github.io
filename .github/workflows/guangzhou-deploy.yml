@@ -157,22 +157,27 @@ jobs:
           jsonwrite(META / "manifest.json", manifest)
           rev = git("rev-parse", "HEAD").decode().strip()
           release = {"revision": rev, "sitemap_sha256": sha(old.read_bytes()), "urls": len(manifest)}
-                  # 全站版权年份自动更新（北京时间）
+          # 全站版权年份自动更新（北京时间）；只处理规范网页的页脚。
           from datetime import datetime, timedelta, timezone
+          from html import unescape
           copyright_year = datetime.now(timezone(timedelta(hours=8))).year
           release["copyright_year"] = copyright_year
-
+          
           space = r"(?:\s|&nbsp;|&#160;|&#xa0;)*"
           dash = r"(?:[-–—−]|&ndash;|&mdash;|&#8211;|&#8212;|&#x2013;|&#x2014;)"
-          pattern = re.compile(
-              r"((?:©|&copy;|&#169;|&#xa9;)" + space + r"2011" +
-              space + dash + space + r")((?:19|20)\d{2})(?!\d)",
-              re.I
-          )
+          mark = r"(?:©|&copy;|&#0*169;|&#x0*a9;)"
+          year_range = r"2011" + space + dash + space + r"(?:19|20)\d{2}(?!\d)"
+          existing = re.compile(mark + space + year_range, re.I)
+          symbol = re.compile(mark, re.I)
+          trailing = re.compile(r"[ \t]*[|｜]" + space + year_range, re.I)
+          footer_pattern = re.compile(r"(<footer\b[^>]*>)(.*?)(</footer\s*>)", re.I | re.S)
           protected = re.compile(
-              r"""<!--.*?-->|<(?P<tag>head|script|style|textarea|pre|code)\b[^>]*>.*?</(?P=tag)\s*>|<(?:"[^"]*"|'[^']*'|[^'">])*>""",
+              r"""<!--.*?-->|<(?P<tag>script|style|textarea|pre|code)\b[^>]*>.*?</(?P=tag)\s*>|<(?:(?:"[^"]*")|(?:'[^']*')|[^'">])*>""",
               re.I | re.S
           )
+          auto_span = re.compile(r'<span\b[^>]*\bdata-gy-copyright-year\b[^>]*>\s*([0-9]{4})\s*</span\s*>', re.I)
+          auto_script = re.compile(r'<script\s+id=["\']gy-auto-copyright-year["\'][^>]*>.*?</script\s*>', re.I | re.S)
+          notice = '© 2011–<span data-gy-copyright-year>' + str(copyright_year) + '</span>'
           script = """<script id="gy-auto-copyright-year">
           (function () {
             function refresh() {
@@ -186,54 +191,105 @@ jobs:
             refresh();
             window.addEventListener("pageshow", refresh);
             document.addEventListener("visibilitychange", refresh);
+            window.setInterval(refresh, 60000);
           })();
           </script>"""
-
-          def update_copyright(html):
-              parts, start, count = [], 0, 0
-              def replace_text(chunk):
-                  nonlocal count
-                  chunk, n = pattern.subn(
-                      lambda m: m.group(1) + '<span data-gy-copyright-year>' +
-                      str(copyright_year) + '</span>', chunk
-                  )
-                  count += n
-                  return chunk
-              for token in protected.finditer(html):
-                  parts.append(replace_text(html[start:token.start()]))
-                  parts.append(token.group())
+          
+          def text_parts(inner):
+              parts, start = [], 0
+              for token in protected.finditer(inner):
+                  parts.append([True, inner[start:token.start()]])
+                  parts.append([False, token.group()])
                   start = token.end()
-              parts.append(replace_text(html[start:]))
-              result = "".join(parts)
-              if count:
-                  end = list(re.finditer(r"</body\s*>", result, re.I))
-                  pos = end[-1].start() if end else len(result)
-                  result = result[:pos] + script + "\n" + result[pos:]
-              return result, count
-
-          updated, missing = 0, []
-          for p in sorted(tracked):
-              if not is_page(p) or excluded(p) or verification(p):
-                  continue
+              parts.append([True, inner[start:]])
+              return parts
+          
+          def update_copyright(html):
+              # Allow a previously generated footer to be checked again without duplicate markers.
+              html = auto_script.sub("", html)
+              footers = list(footer_pattern.finditer(html))
+              if not footers:
+                  line = '<footer style="text-align:center;padding:1rem">' + notice + ' Gao Yuan 高源 · Original website content</footer>'
+                  method = "补建页脚"
+                  end = list(re.finditer(r"</body\s*>", html, re.I))
+                  pos = end[-1].start() if end else len(html)
+                  html = html[:pos] + line + "\n" + html[pos:]
+              else:
+                  footer = footers[-1]
+                  inner = auto_span.sub(lambda m: m.group(1), footer.group(2))
+                  parts = text_parts(inner)
+                  visible = unescape("".join(t for is_text, t in parts if is_text))
+                  # Only edit the website owner's copyright; leave third-party attribution intact.
+                  owner = r"(?:高源|Gao\s+Yuan)"
+                  own_mark = re.search(r"©\s*(?:2011\s*[-–—−]\s*(?:19|20)\d{2}\s*)?" + owner, visible, re.I)
+                  count = sum(len(symbol.findall(t)) for is_text, t in parts if is_text)
+                  method = ""
+                  if own_mark and count == 1:
+                      for part in parts:
+                          if not part[0]: continue
+                          if existing.search(part[1]):
+                              part[1] = existing.sub(lambda m: notice, part[1], count=1)
+                              method = "现有年份标准化"
+                              break
+                      if not method:
+                          removed = 0
+                          for part in parts:
+                              if part[0]:
+                                  part[1], n = trailing.subn("", part[1])
+                                  removed += n
+                          for part in parts:
+                              if part[0] and symbol.search(part[1]):
+                                  part[1] = re.sub(mark + space, lambda m: notice + " ", part[1], count=1, flags=re.I)
+                                  method = "调整旧年份位置" if removed else "补充版权年份"
+                                  break
+                  elif count == 0:
+                      for part in parts:
+                          if not part[0]: continue
+                          m = re.match(r"\s*(?=" + owner + r"(?:\s|[·|｜]))", part[1], re.I)
+                          if m:
+                              part[1] = part[1][:m.end()] + notice + " " + part[1][m.end():]
+                              method = "补充完整版权标识"
+                              break
+                  if not method:
+                      parts.append([False, '<p style="text-align:center;margin:0.8em 0 0">' + notice + ' Gao Yuan 高源 · Original website content</p>'])
+                      method = "补充独立网站版权行"
+                  inner = "".join(t for _, t in parts)
+                  html = html[:footer.start(2)] + inner + html[footer.end(2):]
+              end = list(re.finditer(r"</body\s*>", html, re.I))
+              pos = end[-1].start() if end else len(html)
+              result = html[:pos] + script + "\n" + html[pos:]
+              final_footer = list(footer_pattern.finditer(result))[-1].group(2)
+              if final_footer.count(notice) != 1 or len(auto_span.findall(final_footer)) != 1 or len(auto_script.findall(result)) != 1:
+                  raise RuntimeError("Copyright footer validation failed")
+              return result, method
+          
+          # Run after the SEO manifest is calculated: a calendar-only footer change does not
+          # re-submit unchanged scholarly content or consume the limited daily Baidu quota.
+          audit = {}
+          for url in sorted(manifest):
+              p = path_for(url)
+              if not (SITE / p).is_file(): p = p / "index.html"
+              if not is_page(p): continue
               target = SITE / p
-              if not target.is_file():
-                  continue
               html = target.read_bytes().decode("utf-8")
-              result, count = update_copyright(html)
-              if count:
-                  target.write_bytes(result.encode("utf-8"))
-                  updated += 1
-              elif p in seen_paths:
-                  missing.append(str(p))
-
+              try:
+                  result, method = update_copyright(html)
+              except Exception as e:
+                  raise RuntimeError(f"Copyright validation failed for {p}: {e}") from e
+              target.write_bytes(result.encode("utf-8"))
+              audit[url] = {"path": str(p), "method": method}
+          if len(audit) != sum(is_page(p) for p in seen_paths):
+              raise RuntimeError("Incomplete canonical copyright coverage")
+          jsonwrite(META / "copyright-audit.json", {"year": copyright_year, "pages": audit})
+          release["copyright_pages"] = len(audit)
+          release["copyright_sha256"] = sha((META / "copyright-audit.json").read_bytes())
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(f"## 全站版权年份\n- 当前年份：{copyright_year}\n")
-              f.write(f"- 已设置自动更新的网页：{updated} 个\n")
-              if missing:
-                  f.write("- 未找到原版权日期的规范网页：\n")
-                  for p in missing:
-                      f.write(f"  - {p}\n")
-                      
+              f.write(f"- 版权自动更新：{len(audit)}/{len(audit)} 个规范 HTML 网页，全部校验通过。\n")
+              f.write("- 逐页修复方式：\n")
+              for url, item in audit.items():
+                  f.write(f"  - {item['path']}：{item['method']}\n")
+
           jsonwrite(SITE / "site-release.json", release)
           jsonwrite(META / "site-release.json", release)
           print(f"Revision {rev}: {len(manifest)} canonical URLs")
@@ -264,7 +320,7 @@ jobs:
           import json,sys
           a,b=(json.load(open(p)) for p in sys.argv[1:])
           if a != b:
-              for field in ("revision", "copyright_year", "sitemap_sha256", "urls"):
+              for field in ("revision", "copyright_year", "copyright_pages", "copyright_sha256", "sitemap_sha256", "urls"):
                   if a.get(field) != b.get(field):
                       print(f"Release mismatch: {field}: expected={a.get(field)!r}, actual={b.get(field)!r}", file=sys.stderr)
               sys.exit("Published release does not match expected release")
@@ -279,6 +335,72 @@ jobs:
             echo "$route: release, sitemap and homepage verified"
           done
           CHECK_SH
+          cat > "$RUNNER_TEMP/seo/verify-copyright.py" <<'COPYRIGHT_PY'
+          #!/usr/bin/env python3
+          import json, os, subprocess, sys, time
+          from concurrent.futures import ThreadPoolExecutor
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlencode, urlsplit
+          
+          expected = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          year = str(expected["year"])
+          pages = expected["pages"]
+          class Footer(HTMLParser):
+              def __init__(self, html):
+                  super().__init__(convert_charrefs=True)
+                  self.inside = False
+                  self.text = []
+                  self.markers = 0
+                  self.scripts = 0
+                  self.feed(html)
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "footer": self.inside = True
+                  if self.inside and tag == "span" and "data-gy-copyright-year" in attrs:
+                      self.markers += 1
+                  if tag == "script" and attrs.get("id") == "gy-auto-copyright-year":
+                      self.scripts += 1
+              def handle_endtag(self, tag):
+                  if tag == "footer": self.inside = False
+              def handle_data(self, data):
+                  if self.inside: self.text.append(data)
+          
+          def check(url, route):
+              host = urlsplit(url).hostname
+              args = ["curl", "--noproxy", "*", "-fsS", "--connect-timeout", "8", "--max-time", "20", "-H", "Cache-Control: no-cache, no-store, max-age=0", "-H", "Pragma: no-cache"]
+              if route == "guangzhou": args += ["--resolve", host + ":443:43.136.85.221"]
+              error = ""
+              for attempt in range(3):
+                  query = urlencode({"gy_copyright": year, "probe": f"{os.environ.get('GITHUB_RUN_ID','local')}-{time.time_ns()}"})
+                  response = subprocess.run(args + [url + "?" + query], capture_output=True)
+                  if response.returncode == 0:
+                      page = Footer(response.stdout.decode("utf-8", errors="replace"))
+                      if page.markers == 1 and page.scripts == 1 and "© 2011–" + year in "".join(page.text):
+                          return url, True, ""
+                      error = "copyright footer or automatic year marker not found"
+                  else:
+                      error = f"HTTP request failed (curl {response.returncode})"
+                  if attempt < 2: time.sleep(2 * (attempt + 1))
+              return url, False, error
+          
+          failed = False
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## 两地全站版权逐页核验\n")
+              for route, label in (("public", "公开域名"), ("guangzhou", "广州源站")):
+                  with ThreadPoolExecutor(max_workers=4) as pool:
+                      results = list(pool.map(lambda u: check(u, route), pages))
+                  errors = [(u, msg) for u, ok, msg in results if not ok]
+                  report = f"- {label}：{len(results)-len(errors)}/{len(pages)} 页均显示 © 2011–{year} 且含自动更新程序。"
+                  print(report)
+                  summary.write(report + "\n")
+                  for u, msg in errors:
+                      print(f"{route}: {u}: {msg}", file=sys.stderr)
+                      summary.write(f"  - 核验未通过：{u}（{msg}）\n")
+                  failed |= bool(errors)
+          if failed:
+              sys.exit("One or more published copyright footers failed verification")
+          COPYRIGHT_PY
       - name: Decide whether to deploy
         id: plan
         shell: bash
@@ -407,6 +529,10 @@ jobs:
           done
           echo '## 发布核验：未通过（可能是 CDN 缓存尚未更新）；停止搜索推送。' >> "$GITHUB_STEP_SUMMARY"
           exit 1
+      - name: Verify all canonical copyright footers on both routes
+        if: needs.build.outputs.deploy == 'true'
+        shell: bash
+        run: python3 seo/verify-copyright.py seo/copyright-audit.json
       - name: Load durable notification progress
         shell: bash
         run: |
